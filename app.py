@@ -1,6 +1,9 @@
+# app.py (merged and conflict-resolved)
 import time
+import platform
+import os
+import warnings
 
-import PyPDF2
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -14,28 +17,28 @@ from langchain_community.vectorstores import FAISS
 from langchain_groq import ChatGroq
 from langchain.chains.question_answering import load_qa_chain
 
+# Selenium imports (combined, robust)
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.common.exceptions import NoSuchElementException
+from selenium.common.exceptions import NoSuchElementException, WebDriverException
 from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
 from webdriver_manager.chrome import ChromeDriverManager
 
-import warnings
 from dotenv import load_dotenv
-import os
+
 warnings.filterwarnings('ignore')
 
-
-# -------------- Load environment --------------
+# Load environment variables from .env file (once)
 load_dotenv()
-# hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN")  # not used directly here, but keeping for completeness
+hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN", "")
 
 
 # -------------- Streamlit base config --------------
 def streamlit_config():
+    """Configure Streamlit page and header/title."""
     st.set_page_config(page_title='Resume Analyzer AI', layout="wide")
-
     page_background_color = """
     <style>
     [data-testid="stHeader"] { background: rgba(0,0,0,0); }
@@ -46,12 +49,15 @@ def streamlit_config():
 
 
 def init_session_state():
-    """Ensure required keys exist exactly once per browser session until refresh."""
+    """Ensure required session_state keys exist exactly once per browser session until refresh."""
     defaults = {
         "pdf": None,               # Uploaded file object
         "groq_api_key": "",        # API key
         "pdf_chunks": None,        # Cached chunks from resume
-        "summary_cache": None      # Cached summary text
+        "summary_cache": None,     # Cached summary text
+        "ats_score_result": None,
+        "cover_letter_result": None,
+        "interview_q_result": None
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -63,13 +69,12 @@ class resume_analyzer:
 
     @staticmethod
     def pdf_to_chunks(pdf):
-        # read pdf and it returns memory address
-        pdf_reader = PyPDF2.PdfReader(pdf)
+        """Read PDF and split into text chunks for embeddings / LLM processing."""
+        pdf_reader = PdfReader(pdf)
 
         # extract text from each page separately
         text = ""
         for page in pdf_reader.pages:
-            # guard against None
             page_text = page.extract_text()
             if page_text:
                 text += page_text + "\n"
@@ -85,6 +90,7 @@ class resume_analyzer:
 
     @staticmethod
     def groq_llm(groq_api_key, chunks, analyze):
+        """Use embeddings + FAISS + Groq LLM to run a QA-like analysis on chunks."""
         # Step 1: Use HuggingFace embeddings
         embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
 
@@ -94,9 +100,9 @@ class resume_analyzer:
         # Step 3: Perform similarity search for top-k relevant chunks
         docs = vectorstores.similarity_search(query=analyze, k=3)
 
-        # Step 4: Use Groq's LLaMA3 LLM for question answering
+        # Step 4: Use Groq's LLaMA for question answering
         llm = ChatGroq(
-            model_name="llama-3.1-8b-instant",
+            model_name="llama3-8b-8192",
             api_key=groq_api_key
         )
 
@@ -106,6 +112,7 @@ class resume_analyzer:
 
         return response
 
+    # ----- prompt helpers -----
     @staticmethod
     def summary_prompt(query_with_chunks):
         query = f'''Need a detailed summarization of the following resume and a concluding section:
@@ -222,42 +229,106 @@ class resume_analyzer:
             {resume_summary}
             """
         return query
+
+
 # -------------- LinkedIn Scraper --------------
 class linkedin_scraper:
 
     @staticmethod
-    def webdriver_setup():
-        options = webdriver.ChromeOptions()
-        options.add_argument('--headless')
-        options.add_argument('--no-sandbox')
-        options.add_argument('--disable-dev-shm-usage')
+    def _get_chrome_options(headless=True):
+        """Return configured Chrome Options suitable for local and server deployments."""
+        options = Options()
 
-        # If you run in environments where chrome path is fixed:
-        # options.binary_location = '/usr/bin/chromium'
-        # driver = webdriver.Chrome(service=Service('/usr/bin/chromedriver'), options=options)
+        # Headless if requested (Streamlit cloud / servers need headless)
+        if headless:
+            # new headless can be passed as flag if supported; fallback to classic flag
+            try:
+                options.add_argument("--headless=new")
+            except Exception:
+                options.add_argument("--headless")
+        else:
+            # if not headless, start maximized so UI is usable
+            options.add_argument("--start-maximized")
 
-        # Use webdriver_manager by default for portability
-        driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
-        return driver
+        # Common options for servers and local
+        options.add_argument("--no-sandbox")
+        options.add_argument("--disable-dev-shm-usage")
+        options.add_argument("--disable-gpu")
+        options.add_argument("--disable-extensions")
+        options.add_argument("--disable-popup-blocking")
+        options.add_argument("--disable-notifications")
+        options.add_argument("--window-size=1920,1080")
+        # Prevent Chrome from trying to use automation extension (less detectable)
+        options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        options.add_experimental_option('useAutomationExtension', False)
+
+        # If user provided explicit chrome binary path via env var, use it.
+        chrome_bin_env = os.environ.get("CHROME_BINARY") or os.environ.get("CHROME_BIN")
+        if chrome_bin_env:
+            options.binary_location = chrome_bin_env
+        else:
+            # Try common Linux / Mac / Windows paths
+            if platform.system() == "Linux":
+                for p in ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/headless-chrome"]:
+                    if os.path.exists(p):
+                        options.binary_location = p
+                        break
+            elif platform.system() == "Darwin":
+                # macOS default path
+                possible = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+                if os.path.exists(possible):
+                    options.binary_location = possible
+            else:
+                # Windows typically uses system-installed Chrome; no change required.
+                pass
+
+        return options
 
     @staticmethod
-    def get_userinput():
-        add_vertical_space(2)
-        with st.form(key='linkedin_scarp'):
-            add_vertical_space(1)
-            col1, col2, col3 = st.columns([0.5, 0.3, 0.2], gap='medium')
-            with col1:
-                job_title_input = st.text_input(label='Job Title')
-                job_title_input = job_title_input.split(',') if job_title_input else []
-            with col2:
-                job_location = st.text_input(label='Job Location', value='India')
-            with col3:
-                job_count = st.number_input(label='Job Count', min_value=1, value=1, step=1)
+    def webdriver_setup(headless=True, fallback_local_driver_path=None):
+        """
+        Initialize a Chrome WebDriver using webdriver-manager. If that fails and a fallback
+        local driver path is provided, try using that.
+        """
+        options = linkedin_scraper._get_chrome_options(headless=headless)
 
-            add_vertical_space(1)
-            submit = st.form_submit_button(label='Submit')
-            add_vertical_space(1)
-        return job_title_input, job_location, job_count, submit
+        # Try to auto-install correct chromedriver
+        try:
+            service = Service(ChromeDriverManager().install())
+            driver = webdriver.Chrome(service=service, options=options)
+            return driver
+        except WebDriverException as e:
+            # If automatic install fails, try fallback path if provided
+            if fallback_local_driver_path and os.path.exists(fallback_local_driver_path):
+                try:
+                    service = Service(fallback_local_driver_path)
+                    driver = webdriver.Chrome(service=service, options=options)
+                    return driver
+                except Exception as e2:
+                    raise RuntimeError(f"Failed launching chromedriver from fallback path: {e2}") from e2
+            # Re-raise with helpful message
+            raise RuntimeError(
+                "Failed to start Chrome WebDriver via webdriver-manager. "
+                "If you're on a server, ensure Chrome/Chromium is installed, or set CHROME_BINARY env var. "
+                f"Original error: {e}"
+            ) from e
+
+    @staticmethod
+    def _open_link_wait(driver, link, timeout=15):
+        """Open link and wait until a LinkedIn jobs page marker appears. Raises TimeoutError if not found."""
+        start = time.time()
+        while True:
+            try:
+                driver.get(link)
+                driver.implicitly_wait(5)
+                time.sleep(2)
+                driver.find_element(by=By.CSS_SELECTOR, value='span.switcher-tabs__placeholder-text.m-auto')
+                return
+            except NoSuchElementException:
+                if (time.time() - start) > timeout:
+                    raise TimeoutError("Timed out waiting for LinkedIn jobs page to load (CSS selector not found).")
+                time.sleep(1)
+                continue
 
     @staticmethod
     def build_url(job_title, job_location):
@@ -274,20 +345,8 @@ class linkedin_scraper:
         return link
 
     @staticmethod
-    def open_link(driver, link):
-        while True:
-            try:
-                driver.get(link)
-                driver.implicitly_wait(5)
-                time.sleep(3)
-                driver.find_element(by=By.CSS_SELECTOR, value='span.switcher-tabs__placeholder-text.m-auto')
-                return
-            except NoSuchElementException:
-                continue
-
-    @staticmethod
     def link_open_scrolldown(driver, link, job_count):
-        linkedin_scraper.open_link(driver, link)
+        linkedin_scraper._open_link_wait(driver, link)
         for _ in range(0, job_count):
             body = driver.find_element(by=By.TAG_NAME, value='body')
             body.send_keys(Keys.PAGE_UP)
@@ -350,18 +409,22 @@ class linkedin_scraper:
 
         for i in range(0, len(website_url)):
             try:
-                linkedin_scraper.open_link(driver, website_url[i])
-                driver.find_element(
-                    by=By.CSS_SELECTOR,
-                    value='button[data-tracking-control-name="public_jobs_show-more-html-btn"]'
-                ).click()
+                linkedin_scraper._open_link_wait(driver, website_url[i])
+                try:
+                    driver.find_element(
+                        by=By.CSS_SELECTOR,
+                        value='button[data-tracking-control-name="public_jobs_show-more-html-btn"]'
+                    ).click()
+                except Exception:
+                    pass
+
                 driver.implicitly_wait(5)
                 time.sleep(1)
                 description = driver.find_elements(
                     by=By.CSS_SELECTOR,
                     value='div[class="show-more-less-html__markup relative overflow-hidden"]'
                 )
-                data = [i.text for i in description][0] if description else ''
+                data = [elem.text for elem in description][0] if description else ''
                 if len(data.strip()) > 0 and data not in job_description:
                     job_description.append(data)
                     description_count += 1
@@ -394,10 +457,7 @@ class linkedin_scraper:
                     st.write(df_final.iloc[i, 4])
                 add_vertical_space(3)
         else:
-            st.markdown(
-                '<h5 style="text-align: center;color: orange;">No Matching Jobs Found</h5>',
-                unsafe_allow_html=True
-            )
+            st.markdown('<h5 style="text-align: center;color: orange;">No Matching Jobs Found</h5>', unsafe_allow_html=True)
 
     @staticmethod
     def main():
@@ -408,7 +468,7 @@ class linkedin_scraper:
             if submit:
                 if job_title_input != [] and job_location != '':
                     with st.spinner('Chrome Webdriver Setup Initializing...'):
-                        driver = linkedin_scraper.webdriver_setup()
+                        driver = linkedin_scraper.webdriver_setup(headless=True)
 
                     with st.spinner('Loading More Job Listings...'):
                         link = linkedin_scraper.build_url(job_title_input, job_location)
@@ -421,21 +481,34 @@ class linkedin_scraper:
                     linkedin_scraper.display_data_userinterface(df_final)
 
                 elif job_title_input == []:
-                    st.markdown(
-                        '<h5 style="text-align: center;color: orange;">Job Title is Empty</h5>',
-                        unsafe_allow_html=True
-                    )
+                    st.markdown('<h5 style="text-align: center;color: orange;">Job Title is Empty</h5>', unsafe_allow_html=True)
                 elif job_location == '':
-                    st.markdown(
-                        '<h5 style="text-align: center;color: orange;">Job Location is Empty</h5>',
-                        unsafe_allow_html=True
-                    )
+                    st.markdown('<h5 style="text-align: center;color: orange;">Job Location is Empty</h5>', unsafe_allow_html=True)
         except Exception as e:
             add_vertical_space(2)
             st.markdown(f'<h5 style="text-align: center;color: orange;">{e}</h5>', unsafe_allow_html=True)
         finally:
             if driver:
                 driver.quit()
+
+    @staticmethod
+    def get_userinput():
+        add_vertical_space(2)
+        with st.form(key='linkedin_scarp'):
+            add_vertical_space(1)
+            col1, col2, col3 = st.columns([0.5, 0.3, 0.2], gap='medium')
+            with col1:
+                job_title_input = st.text_input(label='Job Title')
+                job_title_input = job_title_input.split(',') if job_title_input else []
+            with col2:
+                job_location = st.text_input(label='Job Location', value='India')
+            with col3:
+                job_count = st.number_input(label='Job Count', min_value=1, value=1, step=1)
+
+            add_vertical_space(1)
+            submit = st.form_submit_button(label='Submit')
+            add_vertical_space(1)
+        return job_title_input, job_location, job_count, submit
 
 
 # -------------- Helper: ensure inputs exist before running --------------
@@ -456,6 +529,7 @@ add_vertical_space(2)
 
 with st.sidebar:
     add_vertical_space(4)
+    # include ATS Check option
     option = option_menu(
         menu_title='',
         options=['Summary', 'Strength', 'Weakness', 'Job Titles', 'ATS Check', 'Linkedin Jobs'],
@@ -597,8 +671,8 @@ elif option == 'Job Titles':
 
 # ===== LINKEDIN JOBS PAGE =====
 elif option == 'Linkedin Jobs':
-    # This tool is independent from resume/key and remains as-is
     linkedin_scraper.main()
+
 
 # ===== ATS Check ===========
 elif option == 'ATS Check':
@@ -652,13 +726,12 @@ elif option == 'ATS Check':
             st.warning("Please paste a job description to generate interview questions.")
 
         # --- Conditional Display of Results ---
-        # Only show results if the session state variables exist
-        if 'ats_score_result' in st.session_state:
+        if st.session_state.ats_score_result:
             st.write(st.session_state.ats_score_result)
-        if 'cover_letter_result' in st.session_state:
+        if st.session_state.cover_letter_result:
             st.subheader("Generated Cover Letter")
             st.write(st.session_state.cover_letter_result)
-        if 'interview_q_result' in st.session_state:
+        if st.session_state.interview_q_result:
             st.subheader("Preparatory Interview Questions")
             st.write(st.session_state.interview_q_result)
 
